@@ -31,6 +31,23 @@
         ::-webkit-scrollbar-thumb:hover {
             background: #4b5563;
         }
+
+        /* 오디오 비주얼라이저 전용 애니메이션 정의 */
+        @keyframes spin-slow {
+            from { transform: rotate(0deg); }
+            to { transform: rotate(360deg); }
+        }
+        .animate-spin-slow {
+            animation: spin-slow 15s linear infinite;
+        }
+        @keyframes pulse-ring {
+            0% { transform: scale(0.95); opacity: 0.5; }
+            50% { transform: scale(1.1); opacity: 0.2; }
+            100% { transform: scale(0.95); opacity: 0.5; }
+        }
+        .animate-pulse-ring {
+            animation: pulse-ring 3s cubic-bezier(0.4, 0, 0.6, 1) infinite;
+        }
     </style>
 </head>
 <body class="text-gray-100 min-h-screen selection:bg-purple-600 selection:text-white">
@@ -39,7 +56,7 @@
     <script type="text/babel">
         const { useState, useEffect, useRef } = React;
 
-        // 샘플 신청곡 기본 데이터
+        // 샘플 신청곡 기본 데이터 (처음 접속 시 환영용 데모 곡)
         const DEFAULT_PLAYLIST = [
             {
                 id: "sample-1",
@@ -73,16 +90,86 @@
             const [isLoading, setIsLoading] = useState(false);
             const [isDjMode, setIsDjMode] = useState(false);
             const [activeVideo, setActiveVideo] = useState(null);
+            const [isAutoPlayNext, setIsAutoPlayNext] = useState(true); // 자동 다음 곡 전환 여부
             const [searchQuery, setSearchQuery] = useState("");
             const [statusFilter, setStatusFilter] = useState("all"); // all, pending, playing, completed
             const [toast, setToast] = useState({ show: false, message: "", type: "success" });
 
-            // 로컬 스토리지에 자동 저장
+            const playerRef = useRef(null); // YouTube Player API 객체 참조용
+
+            // 브라우저에 YouTube IFrame API 스크립트가 로드되었는지 확인하고 로드함
+            useEffect(() => {
+                if (!window.YT) {
+                    const tag = document.createElement('script');
+                    tag.src = "https://www.youtube.com/iframe_api";
+                    const firstScriptTag = document.getElementsByTagName('script')[0];
+                    firstScriptTag.parentNode.insertBefore(tag, firstScriptTag);
+                }
+            }, []);
+
+            // 로컬 스토리지에 신청곡 목록 자동 실시간 저장
             useEffect(() => {
                 localStorage.setItem("dj_live_playlist", JSON.stringify(playlist));
             }, [playlist]);
 
-            // 알림(Toast) 메시지 띄우기
+            // activeVideo가 변경될 때마다 유튜브 플레이어를 초기화하고 상태 변화를 감지합니다.
+            useEffect(() => {
+                if (!activeVideo) {
+                    if (playerRef.current) {
+                        try { playerRef.current.destroy(); } catch(e) {}
+                        playerRef.current = null;
+                    }
+                    return;
+                }
+
+                let ytPlayer = null;
+
+                const onPlayerStateChange = (event) => {
+                    // YT.PlayerState.ENDED (값이 0일 때 곡 재생이 끝난 것임)
+                    if (event.data === 0) {
+                        handleSongEnded(activeVideo.id);
+                    }
+                };
+
+                const setupPlayer = () => {
+                    try {
+                        ytPlayer = new window.YT.Player('yt-player-container', {
+                            height: '100%',
+                            width: '100%',
+                            videoId: activeVideo.videoId,
+                            playerVars: {
+                                'autoplay': 1,
+                                'enablejsapi': 1,
+                                'rel': 0
+                            },
+                            events: {
+                                'onStateChange': onPlayerStateChange
+                            }
+                        });
+                        playerRef.current = ytPlayer;
+                    } catch (err) {
+                        console.error("YouTube Player 로딩 에러:", err);
+                    }
+                };
+
+                // API가 로드 완료된 후 플레이어 생성
+                if (window.YT && window.YT.Player) {
+                    setupPlayer();
+                } else {
+                    window.onYouTubeIframeAPIReady = () => {
+                        setupPlayer();
+                    };
+                }
+
+                // 클린업: 곡 변경 혹은 컴포넌트 언마운트 시 플레이어 해제
+                return () => {
+                    if (ytPlayer && typeof ytPlayer.destroy === 'function') {
+                        try { ytPlayer.destroy(); } catch(e){}
+                    }
+                };
+            }, [activeVideo?.id]); // id가 바뀔 때 마다 플레이어 리로드
+
+            // 알림(Toast) 메시지 제어
             const showToast = (message, type = "success") => {
                 setToast({ show: true, message, type });
                 setTimeout(() => {
@@ -98,7 +185,7 @@
                 return (match && match[2].length === 11) ? match[2] : null;
             };
 
-            // 동적 입력창 관리
+            // 동적 입력창 조작
             const handleInputChange = (index, value) => {
                 const newInputs = [...inputs];
                 newInputs[index] = value;
@@ -119,7 +206,7 @@
                 setInputs(newInputs);
             };
 
-            // 유튜브 OEmbed를 이용해 메타정보(제목, 제작자) 가져오기
+            // 유튜브 OEmbed를 활용해 실제 곡명, 크리에이터 가져오기
             const fetchYouTubeMeta = async (url) => {
                 try {
                     const res = await fetch(`https://noembed.com/embed?url=${encodeURIComponent(url)}`);
@@ -142,7 +229,6 @@
                 e.preventDefault();
                 setIsLoading(true);
 
-                // 유효한 입력 링크 추출
                 const validLinks = inputs.filter(url => url.trim() !== "");
 
                 if (validLinks.length === 0) {
@@ -161,7 +247,7 @@
                         continue;
                     }
 
-                    // 중복 신청곡 체크
+                    // 중복 신청곡 체크 (재생완료된 것은 신청 가능)
                     const isDuplicate = playlist.some(item => item.videoId === videoId && item.status !== "completed");
                     if (isDuplicate) {
                         failedCount++;
@@ -183,18 +269,18 @@
 
                 if (newRequests.length > 0) {
                     setPlaylist(prev => [...prev, ...newRequests]);
-                    setInputs([""]); // 성공 시 단일 초기화
+                    setInputs([""]); // 단일 입력창으로 초기화
                     showToast(`${newRequests.length}곡의 신청곡이 성공적으로 등록되었습니다! 🎵`, "success");
                 }
 
                 if (failedCount > 0) {
-                    showToast(`일부 올바르지 않거나 중복된 링크(${failedCount}건)는 생략되었습니다.`, "warning");
+                    showToast(`일부 올바르지 않거나 이미 대기 중인 링크(${failedCount}건)는 생략되었습니다.`, "warning");
                 }
 
                 setIsLoading(false);
             };
 
-            // 좋아요 투표 기능
+            // 좋아요 추천 투표 기능
             const handleVote = (id) => {
                 setPlaylist(prev => prev.map(item => {
                     if (item.id === id) {
@@ -205,7 +291,7 @@
                 showToast("신청곡을 추천했습니다! 💜", "success");
             };
 
-            // DJ 기능: 곡 상태 변경
+            // 곡 상태 변경 함수 (통합 제어)
             const handleStatusChange = (id, newStatus) => {
                 setPlaylist(prev => prev.map(item => {
                     if (item.id === id) {
@@ -213,46 +299,84 @@
                     }
                     return item;
                 }));
-                showToast(`곡 상태가 [${newStatus === 'playing' ? '재생중' : newStatus === 'completed' ? '재생완료' : '대기중'}]으로 변경되었습니다.`, "info");
+                
+                const statusName = newStatus === 'playing' ? '재생중' : newStatus === 'completed' ? '재생완료' : '대기중';
+                showToast(`곡 상태가 [${statusName}]으로 변경되었습니다. 완료 수치에 즉시 반영됩니다.`, "info");
             };
 
-            // DJ 기능: 곡 목록에서 완전히 제거
+            // 신청곡 삭제 (누구나 사용 가능)
             const handleDeleteSong = (id) => {
                 if (activeVideo && activeVideo.id === id) {
                     setActiveVideo(null);
                 }
                 setPlaylist(prev => prev.filter(item => item.id !== id));
-                showToast("신청곡이 플레이리스트에서 삭제되었습니다.", "warning");
+                showToast("신청곡이 대기열에서 완전히 삭제되었습니다.", "warning");
             };
 
-            // 플레이어 타겟 선정
+            // 비디오 플레이어 실행 및 '재생중' 상태 자동 승격
             const playVideo = (song) => {
                 setActiveVideo(song);
-                // 현재 재생중인 곡으로 자동 승격 (DJ가 승인하는 흐름 대용)
-                if (song.status === "pending" && isDjMode) {
+                // 대기 중인 곡을 틀었을 때, 바로 '재생중' 상태로 격상하여 리스트 상단으로 이동시킴
+                if (song.status === "pending") {
                     handleStatusChange(song.id, "playing");
                 }
             };
 
-            // 필터 및 검색된 대기열 목록
+            // 유튜브 영상 재생이 끝났을 때 자동 실행되는 함수
+            const handleSongEnded = (endedSongId) => {
+                // 1. 끝난 곡의 상태를 '재생완료'로 업그레이드 (완료된 곡 수 실시간 카운트 업!)
+                setPlaylist(prev => {
+                    const updatedPlaylist = prev.map(item => {
+                        if (item.id === endedSongId) {
+                            return { ...item, status: "completed" };
+                        }
+                        return item;
+                    });
+
+                    // 2. 만약 연속 재생 옵션이 활성화되어 있다면 바로 다음 대기곡(pending)을 찾아서 연속 재생
+                    if (isAutoPlayNext) {
+                        // 남은 대기곡들만 필터링하여 신청 시간순(먼저 들어온 순)으로 정렬
+                        const nextPendingSongs = updatedPlaylist
+                            .filter(item => item.status === "pending")
+                            .sort((a, b) => new Date(a.requestedAt) - new Date(b.requestedAt));
+
+                        if (nextPendingSongs.length > 0) {
+                            const nextSong = nextPendingSongs[0];
+                            // 약간의 딜레이 후 다음 비디오 자동 시작
+                            setTimeout(() => {
+                                playVideo(nextSong);
+                                showToast(`이어서 다음 신청곡 [${nextSong.title}] 재생을 시작합니다! 🎶`, "success");
+                            }, 1000);
+                        } else {
+                            setActiveVideo(null);
+                            showToast("모든 대기 신청곡 재생이 완료되었습니다! 🎉", "success");
+                        }
+                    } else {
+                        setActiveVideo(null);
+                    }
+
+                    return updatedPlaylist;
+                });
+            };
+
+            // 필터 및 검색 기준 적용 대기열 리스트 산출
             const filteredPlaylist = playlist
                 .filter(item => {
-                    // 검색 필터
                     const matchesSearch = item.title.toLowerCase().includes(searchQuery.toLowerCase()) || 
                                           item.author.toLowerCase().includes(searchQuery.toLowerCase());
-                    // 탭 필터
                     if (statusFilter === "all") return matchesSearch;
                     return item.status === statusFilter && matchesSearch;
                 })
                 .sort((a, b) => {
-                    // 기본 정렬: 재생중 우선 ➔ 그다음 추천수(좋아요) 내림차순 ➔ 최신 등록순
+                    // 정렬 로직: 현재 재생 중인 곡이 무조건 1등 최상단 고정
                     if (a.status === "playing" && b.status !== "playing") return -1;
                     if (b.status === "playing" && a.status !== "playing") return 1;
-                    if (b.votes !== a.votes) return b.votes - a.votes;
-                    return new Date(b.requestedAt) - new Date(a.requestedAt);
+                    
+                    // 재생 상태가 같다면 먼저 신청한 노래가 무조건 먼저 출력되도록 시간 기반 선착순 정렬 (FIFO)
+                    return new Date(a.requestedAt) - new Date(b.requestedAt);
                 });
 
-            // 통계 정보 계산
+            // 통계 카운트 계산
             const pendingCount = playlist.filter(item => item.status === "pending").length;
             const playingCount = playlist.filter(item => item.status === "playing").length;
             const completedCount = playlist.filter(item => item.status === "completed").length;
@@ -270,16 +394,30 @@
                                 </div>
                                 <div>
                                     <h1 class="text-xl font-black tracking-tight bg-clip-text text-transparent bg-gradient-to-r from-white via-gray-100 to-gray-400">DJ LIVE BOARD</h1>
-                                    <p class="text-xs text-purple-400 font-medium">실시간 온라인 신청곡 플레이리스트</p>
+                                    <p class="text-xs text-purple-400 font-medium">실시간 신청곡 & 연속 재생 시스템</p>
                                 </div>
                             </div>
 
-                            {/* 관리 도구 / DJ 모드 스위치 */}
-                            <div class="flex items-center gap-4">
+                            {/* 옵션 및 모드 전환 */}
+                            <div class="flex items-center gap-3.5">
+                                {/* 자동 재생 토글 */}
+                                <label class="flex items-center gap-2 cursor-pointer bg-gray-850 px-3 py-1.5 rounded-xl border border-gray-800">
+                                    <input 
+                                        type="checkbox" 
+                                        checked={isAutoPlayNext}
+                                        onChange={(e) => {
+                                            setIsAutoPlayNext(e.target.checked);
+                                            showToast(e.target.checked ? "자동 연속 재생이 켜졌습니다." : "자동 재생이 꺼졌습니다. 수동으로 곡을 선택해 주세요.", "info");
+                                        }}
+                                        class="accent-purple-500 rounded cursor-pointer w-4 h-4"
+                                    />
+                                    <span class="text-xs font-bold text-gray-300">연속 재생 ON</span>
+                                </label>
+
                                 <button 
                                     onClick={() => {
                                         setIsDjMode(!isDjMode);
-                                        showToast(isDjMode ? "일반 모드로 전환되었습니다." : "DJ 관리자 모드가 활성화되었습니다. 곡 상태 변경 권한이 부여됩니다.", "info");
+                                        showToast(isDjMode ? "일반 모드로 전환되었습니다." : "DJ 관리자 모드가 활성화되었습니다.", "info");
                                     }}
                                     class={`px-4 py-2 rounded-xl text-sm font-bold tracking-wide transition-all duration-300 flex items-center gap-2 border ${
                                         isDjMode 
@@ -288,7 +426,7 @@
                                     }`}
                                 >
                                     <span class={`w-2.5 h-2.5 rounded-full ${isDjMode ? 'bg-purple-400 animate-pulse' : 'bg-gray-500'}`}></span>
-                                    {isDjMode ? "DJ 관리모드 ON" : "DJ 권한 실행"}
+                                    {isDjMode ? "DJ 모드 ON" : "DJ 권한 활성화"}
                                 </button>
                             </div>
                         </div>
@@ -297,12 +435,12 @@
                     {/* 메인 콘텐츠 바디 */}
                     <main class="max-w-7xl mx-auto px-4 py-8 sm:px-6 flex-grow w-full grid grid-cols-1 lg:grid-cols-12 gap-8">
                         
-                        {/* 왼쪽: 신청 및 플레이어 영역 (5칸 차지) */}
+                        {/* 왼쪽: 신청 및 유튜브 스마트 플레이어 영역 (5칸 차지) */}
                         <section class="lg:col-span-5 flex flex-col gap-6">
                             
-                            {/* 플레이어 카드 (활성화되었을 때만 표시) */}
+                            {/* 유튜브 완벽 연동 스마트 플레이어 카드 */}
                             {activeVideo ? (
-                                <div class="bg-gray-900 border border-purple-500/30 rounded-3xl p-5 shadow-2xl relative overflow-hidden transition-all duration-300">
+                                <div class="bg-gray-900 border border-purple-500/40 rounded-3xl p-5 shadow-2xl relative overflow-hidden transition-all duration-300">
                                     <div class="absolute -top-10 -right-10 w-40 h-40 bg-purple-600/10 rounded-full blur-3xl pointer-events-none"></div>
                                     <div class="flex justify-between items-start mb-3">
                                         <span class="px-3 py-1 bg-purple-900/50 text-purple-300 border border-purple-700/50 text-xs font-semibold rounded-full flex items-center gap-1.5 animate-pulse">
@@ -317,38 +455,79 @@
                                         </button>
                                     </div>
                                     
-                                    {/* 유튜브 IFrame */}
-                                    <div class="aspect-video w-full rounded-2xl overflow-hidden bg-black shadow-inner border border-gray-800 mb-4">
-                                        <iframe 
-                                            class="w-full h-full"
-                                            src={`https://www.youtube.com/embed/${activeVideo.videoId}?autoplay=1&enablejsapi=1`}
-                                            title={activeVideo.title}
-                                            frameBorder="0"
-                                            allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" 
-                                            allowFullScreen
-                                        ></iframe>
+                                    {}
+                                    {/* 비디오 미리보기 화면을 없애고 오디오 전용 아날로그 바이닐 턴테이블 디자인으로 대체 */}
+                                    <div class="relative w-full aspect-square sm:aspect-video rounded-3xl overflow-hidden bg-gradient-to-b from-gray-950 to-gray-900 border border-gray-800 flex flex-col items-center justify-center p-6 mb-4 shadow-inner">
+                                        {/* 파동 음향 효과 백그라운드 */}
+                                        <div class="absolute w-44 h-44 rounded-full bg-purple-500/10 animate-pulse-ring pointer-events-none"></div>
+                                        
+                                        {/* 회전하는 빈티지 바이닐(레코드) 디스크 */}
+                                        <div class="relative w-36 h-36 rounded-full bg-black border-4 border-gray-800 shadow-2xl flex items-center justify-center animate-spin-slow">
+                                            {/* 아날로그 레코드판 결 무늬 */}
+                                            <div class="absolute inset-2 rounded-full border border-gray-900/40"></div>
+                                            <div class="absolute inset-4 rounded-full border border-gray-950/60"></div>
+                                            <div class="absolute inset-8 rounded-full border border-gray-900/30"></div>
+                                            
+                                            {/* 중심부 앨범 커버 썸네일 (원형) */}
+                                            <div class="w-16 h-16 rounded-full overflow-hidden border-2 border-purple-500 relative z-10 pointer-events-none select-none">
+                                                <img 
+                                                    src={`https://img.youtube.com/vi/${activeVideo.videoId}/mqdefault.jpg`} 
+                                                    alt="Album Cover"
+                                                    class="w-full h-full object-cover"
+                                                    onError={(e) => {
+                                                        e.target.onerror = null;
+                                                        e.target.src = "https://images.unsplash.com/photo-1614613535308-eb5fbd3d2c17?w=150&q=80";
+                                                    }}
+                                                />
+                                            </div>
+                                            {/* 중심부 센터홀 */}
+                                            <div class="absolute w-4 h-4 rounded-full bg-gray-950 border border-gray-800 z-20 flex items-center justify-center">
+                                                <div class="w-1.5 h-1.5 rounded-full bg-purple-500"></div>
+                                            </div>
+                                        </div>
+                                        
+                                        {/* 오디오 바 이퀄라이저 데코레이션 */}
+                                        <div class="flex items-end gap-1.5 mt-6 h-6">
+                                            <span class="w-1.5 h-3 bg-purple-500 rounded animate-bounce" style={{ animationDelay: '0.1s' }}></span>
+                                            <span class="w-1.5 h-5 bg-purple-400 rounded animate-bounce" style={{ animationDelay: '0.3s' }}></span>
+                                            <span class="w-1.5 h-6 bg-indigo-500 rounded animate-bounce" style={{ animationDelay: '0.5s' }}></span>
+                                            <span class="w-1.5 h-4 bg-purple-500 rounded animate-bounce" style={{ animationDelay: '0.2s' }}></span>
+                                            <span class="w-1.5 h-2 bg-indigo-400 rounded animate-bounce" style={{ animationDelay: '0.4s' }}></span>
+                                        </div>
+                                    </div>
+
+                                    {/* 유튜브 공식 SDK 바인딩 컨테이너 (실제 비디오는 화면 뒤에 보이지 않게 숨겨둡니다) */}
+                                    <div class="absolute w-1 h-1 opacity-0 pointer-events-none overflow-hidden" style={{ top: '-9999px', left: '-9999px' }}>
+                                        <div id="yt-player-container"></div>
                                     </div>
 
                                     <h3 class="font-bold text-lg text-white line-clamp-2 leading-snug">{activeVideo.title}</h3>
-                                    <p class="text-sm text-gray-400 mt-1 mb-3">Ch. {activeVideo.author}</p>
+                                    <p class="text-xs text-purple-400 mt-1 mb-4 font-semibold">Ch. {activeVideo.author}</p>
 
-                                    {/* 현재곡 전용 DJ 컨트롤러 */}
-                                    {isDjMode && (
-                                        <div class="flex items-center gap-2 pt-3 border-t border-gray-800/80">
-                                            <button 
-                                                onClick={() => handleStatusChange(activeVideo.id, "completed")}
-                                                class="flex-1 bg-green-600/20 hover:bg-green-600/40 text-green-300 border border-green-700/50 py-2 rounded-xl text-xs font-bold transition"
-                                            >
-                                                ✓ 재생 완료 완료 처리
-                                            </button>
+                                    {/* 수동 상태 처리 및 직접 완료 버튼 (완료곡 카운트 해결) */}
+                                    <div class="flex flex-col gap-2 pt-3 border-t border-gray-800/80">
+                                        <button 
+                                            onClick={() => {
+                                                handleStatusChange(activeVideo.id, "completed");
+                                                handleSongEnded(activeVideo.id); // 완료 이벤트 호출하여 다음 곡 자동 탐색
+                                            }}
+                                            class="w-full bg-green-600/25 hover:bg-green-600/40 text-green-300 border border-green-700/50 py-3 rounded-2xl text-xs font-bold transition flex items-center justify-center gap-2"
+                                        >
+                                            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2.5">
+                                                <path stroke-linecap="round" stroke-linejoin="round" d="M5 13l4 4L19 7"></path>
+                                            </svg>
+                                            이 노래 직접 재생 완료 처리 (카운트 반영)
+                                        </button>
+
+                                        {isDjMode && (
                                             <button 
                                                 onClick={() => handleStatusChange(activeVideo.id, "pending")}
-                                                class="bg-gray-800 hover:bg-gray-700 text-gray-300 py-2 px-4 rounded-xl text-xs font-bold transition"
+                                                class="w-full bg-gray-800 hover:bg-gray-700 text-gray-300 py-2 rounded-xl text-xs font-bold transition"
                                             >
-                                                대기중으로 되돌리기
+                                                대기 상태(Pending)로 되돌리기
                                             </button>
-                                        </div>
-                                    )}
+                                        )}
+                                    </div>
                                 </div>
                             ) : (
                                 <div class="bg-gray-900/50 border border-gray-800/80 rounded-3xl p-6 text-center shadow-lg flex flex-col items-center justify-center py-10">
@@ -359,23 +538,23 @@
                                         </svg>
                                     </div>
                                     <h3 class="font-bold text-gray-300 text-base">선택된 재생 곡이 없습니다.</h3>
-                                    <p class="text-xs text-gray-500 mt-1 max-w-xs leading-relaxed">우측 신청곡 리스트에서 음악 카드를 클릭하면 상세한 영상 연동 플레이어가 가동됩니다.</p>
+                                    <p class="text-xs text-gray-500 mt-1 max-w-xs leading-relaxed">오른쪽 신청곡 리스트에서 원하는 노래를 클릭하여 가동해 보세요. 재생이 끝나면 자동으로 다음 곡이 재생되며 완료 통계가 누적됩니다!</p>
                                 </div>
                             )}
 
-                            {/* 신청하기 카드 폼 */}
+                            {/* 스마트 신청 링크 추가 폼 */}
                             <div class="bg-gray-900 border border-gray-800 rounded-3xl p-6 shadow-xl relative">
                                 <div class="flex items-center justify-between mb-4">
                                     <div class="flex items-center gap-2">
                                         <span class="w-2.5 h-2.5 rounded-full bg-purple-500"></span>
-                                        <h2 class="text-lg font-bold text-white tracking-tight">신청곡 보내기</h2>
+                                        <h2 class="text-lg font-bold text-white tracking-tight">신청곡 전송</h2>
                                     </div>
                                     <span class="text-xs text-gray-400 bg-gray-800 px-2.5 py-1 rounded-full font-medium">YouTube전용</span>
                                 </div>
 
                                 <p class="text-xs text-gray-400 mb-5 leading-relaxed">
-                                    듣고 싶은 유튜브 동영상 링크를 복사하여 아래에 입력해 주세요. 
-                                    <strong class="text-purple-400"> [+ 추가]</strong> 버튼을 통해 한 번에 여러 곡을 대기열에 올릴 수 있습니다.
+                                    유튜브 주소를 입력해 주시면 실제 정보(제목/크리에이터)를 분석하여 가져옵니다. 
+                                    <strong class="text-purple-400"> [+ 신청곡 링크 칸 추가하기]</strong>를 클릭하면 복수 제출도 가능합니다.
                                 </p>
 
                                 <form onSubmit={handleSubmit} class="space-y-4">
@@ -392,18 +571,18 @@
                                                     type="url"
                                                     value={input}
                                                     onChange={(e) => handleInputChange(index, e.target.value)}
-                                                    placeholder="https://www.youtube.com/watch?v=..."
+                                                    placeholder="유튜브 링크 복사 후 붙여넣기"
                                                     class="w-full bg-gray-950/80 hover:bg-gray-950 text-gray-100 placeholder-gray-500 text-sm pl-10 pr-4 py-3 rounded-2xl border border-gray-800 focus:border-purple-500 focus:ring-2 focus:ring-purple-500/20 outline-none transition duration-200"
                                                 />
                                             </div>
                                             
-                                            {/* 개별 입력창 삭제 버튼 */}
+                                            {/* 개별 입력창 삭제 */}
                                             {inputs.length > 1 && (
                                                 <button 
                                                     type="button"
                                                     onClick={() => removeInputField(index)}
                                                     class="p-3 text-gray-400 hover:text-red-400 bg-gray-950 hover:bg-red-500/10 rounded-2xl border border-gray-800 hover:border-red-500/30 transition duration-150"
-                                                    title="이 입력창 제거"
+                                                    title="이 칸 지우기"
                                                 >
                                                     <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
                                                         <path stroke-linecap="round" stroke-linejoin="round" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"></path>
@@ -413,7 +592,7 @@
                                         </div>
                                     ))}
 
-                                    {/* 동적 입력란 추가 버튼 */}
+                                    {/* 플러스(+) 버튼 추가창 */}
                                     <button
                                         type="button"
                                         onClick={addInputField}
@@ -425,7 +604,7 @@
                                         신청곡 링크 칸 추가하기 (+)
                                     </button>
 
-                                    {/* 송출 전송 버튼 */}
+                                    {/* 접수 제출 */}
                                     <button
                                         type="submit"
                                         disabled={isLoading}
@@ -438,7 +617,7 @@
                                                 <path stroke-linecap="round" stroke-linejoin="round" d="M6 12L3.269 3.126A59.768 59.768 0 0121.485 12 59.77 59.77 0 013.27 20.876L5.999 12zm0 0h7.5"></path>
                                             </svg>
                                         )}
-                                        {isLoading ? "동영상 정보 분석 중..." : "대기열에 일괄 신청하기"}
+                                        {isLoading ? "동영상 정보 확인 중..." : "대기열에 접수하기"}
                                     </button>
                                 </form>
                             </div>
@@ -447,18 +626,18 @@
                         {/* 오른쪽: 신청 대기열 대시보드 리스트 (7칸 차지) */}
                         <section class="lg:col-span-7 flex flex-col gap-5">
                             
-                            {/* 통계 현황판 */}
+                            {/* 실시간 통계 보드 */}
                             <div class="grid grid-cols-3 gap-3">
                                 <div class="bg-gray-900 border border-gray-800 rounded-2xl p-3.5 text-center shadow-md">
-                                    <p class="text-xs text-gray-400 font-medium mb-1">대기중</p>
+                                    <p class="text-xs text-gray-400 font-medium mb-1">대기 중</p>
                                     <p class="text-lg sm:text-2xl font-black text-amber-400">{pendingCount}</p>
                                 </div>
-                                <div class="bg-gray-900 border border-gray-800 rounded-2xl p-3.5 text-center shadow-md">
-                                    <p class="text-xs text-gray-400 font-medium mb-1">재생중</p>
-                                    <p class="text-lg sm:text-2xl font-black text-purple-400">{playingCount}</p>
+                                <div class="bg-gray-900 border border-purple-500/20 rounded-2xl p-3.5 text-center shadow-md">
+                                    <p class="text-xs text-purple-400 font-medium mb-1">재생 중</p>
+                                    <p class="text-lg sm:text-2xl font-black text-purple-400 animate-pulse">{playingCount}</p>
                                 </div>
-                                <div class="bg-gray-900 border border-gray-800 rounded-2xl p-3.5 text-center shadow-md">
-                                    <p class="text-xs text-gray-400 font-medium mb-1">완료됨</p>
+                                <div class="bg-gray-900 border border-green-500/20 rounded-2xl p-3.5 text-center shadow-md">
+                                    <p class="text-xs text-green-400 font-medium mb-1">재생 완료됨</p>
                                     <p class="text-lg sm:text-2xl font-black text-green-400">{completedCount}</p>
                                 </div>
                             </div>
@@ -507,7 +686,7 @@
                                         type="text"
                                         value={searchQuery}
                                         onChange={(e) => setSearchQuery(e.target.value)}
-                                        placeholder="곡명, 크리에이터 검색"
+                                        placeholder="곡명, 아티스트명으로 검색"
                                         class="w-full bg-gray-950 text-xs text-gray-100 placeholder-gray-500 pl-8 pr-3.5 py-2 rounded-xl border border-gray-800 focus:border-purple-500/60 focus:outline-none transition"
                                     />
                                     <div class="absolute inset-y-0 left-0 pl-2.5 flex items-center pointer-events-none text-gray-500">
@@ -522,7 +701,7 @@
                             <div class="space-y-3.5">
                                 {filteredPlaylist.length === 0 ? (
                                     <div class="bg-gray-900/30 border border-gray-800 rounded-3xl p-12 text-center">
-                                        <p class="text-sm text-gray-500">조회 및 일치하는 신청곡이 없습니다.</p>
+                                        <p class="text-sm text-gray-500">일치하는 신청곡 내역이 없습니다.</p>
                                     </div>
                                 ) : (
                                     filteredPlaylist.map((song) => {
@@ -543,7 +722,7 @@
                                             >
                                                 <div class="p-4 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
                                                     
-                                                    {/* 곡 상세 정보 (썸네일 + 메타) */}
+                                                    {/* 곡 상세 정보 (썸네일 + 정보) 클릭 시 재생 */}
                                                     <div 
                                                         onClick={() => playVideo(song)}
                                                         class="flex items-center gap-4 cursor-pointer flex-grow w-full min-w-0"
@@ -564,10 +743,10 @@
                                                             </div>
                                                         </div>
 
-                                                        {/* 텍스트 내용 */}
+                                                        {/* 노래 텍스트 메타 */}
                                                         <div class="min-w-0 flex-grow">
                                                             <div class="flex items-center gap-1.5 mb-1 flex-wrap">
-                                                                {/* 상태 배지 */}
+                                                                {/* 상태별 스마트 배지 */}
                                                                 {isPlaying && (
                                                                     <span class="px-2 py-0.5 bg-purple-500 text-white text-[10px] font-extrabold rounded-md animate-pulse">ON AIR</span>
                                                                 )}
@@ -584,10 +763,10 @@
                                                         </div>
                                                     </div>
 
-                                                    {/* 액션 컨트롤러 (추천 투표 및 관리자 조작) */}
+                                                    {/* 추천 투표 및 신청 삭제 통합 컨트롤 */}
                                                     <div class="flex items-center justify-between sm:justify-end gap-2 w-full sm:w-auto pt-2 sm:pt-0 border-t border-gray-800 sm:border-0">
                                                         
-                                                        {/* 추천 투표 버튼 */}
+                                                        {/* 추천 기능 */}
                                                         <button 
                                                             onClick={() => handleVote(song.id)}
                                                             class={`px-3 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition ${
@@ -595,7 +774,7 @@
                                                                 ? "bg-purple-600/20 hover:bg-purple-600/30 text-purple-300 border border-purple-500/30" 
                                                                 : "bg-gray-800 hover:bg-gray-700 text-gray-400"
                                                             }`}
-                                                            title="이 신청곡 추천하기"
+                                                            title="이 신청곡 추천"
                                                         >
                                                             <svg class="w-3.5 h-3.5 fill-current" viewBox="0 0 20 20">
                                                                 <path d="M2 10.5a1.5 1.5 0 113 0v6a1.5 1.5 0 01-3 0v-6zM6 10.333v5.43a2 2 0 001.106 1.79l.05.025A4 4 0 008.943 18h5.416a2 2 0 001.962-1.608l1.2-6A2 2 0 0015.56 8H12V4a2 2 0 00-2-2 1 1 0 00-1 1v.667a4 4 0 01-.8 2.4L6.8 9.2a2 2 0 00-.8 1.133z"></path>
@@ -603,10 +782,20 @@
                                                             <span>{song.votes}</span>
                                                         </button>
 
-                                                        {/* DJ 전용 상태 전환/제거 버튼 세트 */}
+                                                        {/* 사용자 자율 삭제 버튼 (영구 탑재) */}
+                                                        <button 
+                                                            onClick={() => handleDeleteSong(song.id)}
+                                                            class="p-2 bg-red-600/15 hover:bg-red-600/30 text-red-400 border border-red-500/20 hover:border-red-500/40 rounded-xl transition"
+                                                            title="이 신청곡 삭제"
+                                                        >
+                                                            <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"></path>
+                                                            </svg>
+                                                        </button>
+
+                                                        {/* DJ 전용 강제 전환 버튼 세트 */}
                                                         {isDjMode && (
                                                             <div class="flex items-center gap-1">
-                                                                {/* 재생 <-> 대기 토글 */}
                                                                 <button 
                                                                     onClick={() => handleStatusChange(song.id, isPlaying ? "pending" : "playing")}
                                                                     class={`p-2 rounded-xl text-xs font-semibold border transition ${
@@ -614,20 +803,8 @@
                                                                         ? "bg-amber-600/20 hover:bg-amber-600/40 text-amber-300 border-amber-600/30" 
                                                                         : "bg-purple-600/20 hover:bg-purple-600/40 text-purple-300 border-purple-600/30"
                                                                     }`}
-                                                                    title={isPlaying ? "대기중으로 변경" : "재생중으로 설정"}
                                                                 >
                                                                     {isPlaying ? "대기" : "재생"}
-                                                                </button>
-
-                                                                {/* 강제 삭제 버튼 */}
-                                                                <button 
-                                                                    onClick={() => handleDeleteSong(song.id)}
-                                                                    class="p-2 bg-red-600/15 hover:bg-red-600/30 text-red-400 border border-red-500/20 hover:border-red-500/40 rounded-xl transition"
-                                                                    title="영구 삭제"
-                                                                >
-                                                                    <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"></path>
-                                                                    </svg>
                                                                 </button>
                                                             </div>
                                                         )}
