@@ -94,6 +94,7 @@
             const [searchQuery, setSearchQuery] = useState("");
             const [statusFilter, setStatusFilter] = useState("all"); // all, pending, playing, completed
             const [toast, setToast] = useState({ show: false, message: "", type: "success" });
+            const [isVideoPlaying, setIsVideoPlaying] = useState(true); // 재생/일시정지 상태
 
             const playerRef = useRef(null); // YouTube Player API 객체 참조용
 
@@ -128,6 +129,10 @@
                     // YT.PlayerState.ENDED (값이 0일 때 곡 재생이 끝난 것임)
                     if (event.data === 0) {
                         handleSongEnded(activeVideo.id);
+                    } else if (event.data === 1) { // PLAYING
+                        setIsVideoPlaying(true);
+                    } else if (event.data === 2) { // PAUSED
+                        setIsVideoPlaying(false);
                     }
                 };
 
@@ -316,9 +321,28 @@
             // 비디오 플레이어 실행 및 '재생중' 상태 자동 승격
             const playVideo = (song) => {
                 setActiveVideo(song);
+                setIsVideoPlaying(true);
                 // 대기 중인 곡을 틀었을 때, 바로 '재생중' 상태로 격상하여 리스트 상단으로 이동시킴
                 if (song.status === "pending") {
                     handleStatusChange(song.id, "playing");
+                }
+            };
+
+            // 재생/일시정지 토글 함수
+            const togglePlayPause = () => {
+                // 유튜브 플레이어 객체가 존재하고 제어 함수가 있는지 확인
+                if (playerRef.current && typeof playerRef.current.pauseVideo === 'function') {
+                    // 유튜브 내부 상태값과 무관하게 현재 UI 상태를 기준으로 반전 실행
+                    if (isVideoPlaying) {
+                        playerRef.current.pauseVideo();
+                    } else {
+                        playerRef.current.playVideo();
+                    }
+                    // 즉각적인 UI 반응(레코드판 멈춤/재생 등)을 위해 상태를 먼저 업데이트
+                    setIsVideoPlaying(!isVideoPlaying);
+                } else {
+                    // API 로딩이 아직 완료되지 않았을 경우
+                    showToast("플레이어를 연결하는 중입니다. 잠시 후 다시 시도해주세요.", "warning");
                 }
             };
 
@@ -459,10 +483,10 @@
                                     {/* 비디오 미리보기 화면을 없애고 오디오 전용 아날로그 바이닐 턴테이블 디자인으로 대체 */}
                                     <div class="relative w-full aspect-square sm:aspect-video rounded-3xl overflow-hidden bg-gradient-to-b from-gray-950 to-gray-900 border border-gray-800 flex flex-col items-center justify-center p-6 mb-4 shadow-inner">
                                         {/* 파동 음향 효과 백그라운드 */}
-                                        <div class="absolute w-44 h-44 rounded-full bg-purple-500/10 animate-pulse-ring pointer-events-none"></div>
+                                        <div class="absolute w-44 h-44 rounded-full bg-purple-500/10 animate-pulse-ring pointer-events-none" style={{ animationPlayState: isVideoPlaying ? 'running' : 'paused' }}></div>
                                         
                                         {/* 회전하는 빈티지 바이닐(레코드) 디스크 */}
-                                        <div class="relative w-36 h-36 rounded-full bg-black border-4 border-gray-800 shadow-2xl flex items-center justify-center animate-spin-slow">
+                                        <div class="relative w-36 h-36 rounded-full bg-black border-4 border-gray-800 shadow-2xl flex items-center justify-center animate-spin-slow" style={{ animationPlayState: isVideoPlaying ? 'running' : 'paused' }}>
                                             {/* 아날로그 레코드판 결 무늬 */}
                                             <div class="absolute inset-2 rounded-full border border-gray-900/40"></div>
                                             <div class="absolute inset-4 rounded-full border border-gray-950/60"></div>
@@ -488,11 +512,11 @@
                                         
                                         {/* 오디오 바 이퀄라이저 데코레이션 */}
                                         <div class="flex items-end gap-1.5 mt-6 h-6">
-                                            <span class="w-1.5 h-3 bg-purple-500 rounded animate-bounce" style={{ animationDelay: '0.1s' }}></span>
-                                            <span class="w-1.5 h-5 bg-purple-400 rounded animate-bounce" style={{ animationDelay: '0.3s' }}></span>
-                                            <span class="w-1.5 h-6 bg-indigo-500 rounded animate-bounce" style={{ animationDelay: '0.5s' }}></span>
-                                            <span class="w-1.5 h-4 bg-purple-500 rounded animate-bounce" style={{ animationDelay: '0.2s' }}></span>
-                                            <span class="w-1.5 h-2 bg-indigo-400 rounded animate-bounce" style={{ animationDelay: '0.4s' }}></span>
+                                            <span class="w-1.5 h-3 bg-purple-500 rounded animate-bounce" style={{ animationDelay: '0.1s', animationPlayState: isVideoPlaying ? 'running' : 'paused' }}></span>
+                                            <span class="w-1.5 h-5 bg-purple-400 rounded animate-bounce" style={{ animationDelay: '0.3s', animationPlayState: isVideoPlaying ? 'running' : 'paused' }}></span>
+                                            <span class="w-1.5 h-6 bg-indigo-500 rounded animate-bounce" style={{ animationDelay: '0.5s', animationPlayState: isVideoPlaying ? 'running' : 'paused' }}></span>
+                                            <span class="w-1.5 h-4 bg-purple-500 rounded animate-bounce" style={{ animationDelay: '0.2s', animationPlayState: isVideoPlaying ? 'running' : 'paused' }}></span>
+                                            <span class="w-1.5 h-2 bg-indigo-400 rounded animate-bounce" style={{ animationDelay: '0.4s', animationPlayState: isVideoPlaying ? 'running' : 'paused' }}></span>
                                         </div>
                                     </div>
 
@@ -506,6 +530,28 @@
 
                                     {/* 수동 상태 처리 및 직접 완료 버튼 (완료곡 카운트 해결) */}
                                     <div class="flex flex-col gap-2 pt-3 border-t border-gray-800/80">
+                                        {/* 재생/일시정지 버튼 */}
+                                        <button 
+                                            onClick={togglePlayPause}
+                                            class={`w-full py-3 rounded-2xl text-xs font-bold transition flex items-center justify-center gap-2 ${
+                                                isVideoPlaying 
+                                                ? 'bg-amber-600/20 hover:bg-amber-600/30 text-amber-400 border border-amber-700/40' 
+                                                : 'bg-indigo-600/20 hover:bg-indigo-600/30 text-indigo-300 border border-indigo-700/40'
+                                            }`}
+                                        >
+                                            {isVideoPlaying ? (
+                                                <>
+                                                    <svg class="w-4 h-4" fill="currentColor" viewBox="0 0 24 24"><path d="M6 4h4v16H6zm8 0h4v16h-4z"></path></svg>
+                                                    일시정지
+                                                </>
+                                            ) : (
+                                                <>
+                                                    <svg class="w-4 h-4" fill="currentColor" viewBox="0 0 24 24"><path d="M8 5v14l11-7z"></path></svg>
+                                                    재생 계속하기
+                                                </>
+                                            )}
+                                        </button>
+
                                         <button 
                                             onClick={() => {
                                                 handleStatusChange(activeVideo.id, "completed");
